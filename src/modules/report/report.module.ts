@@ -7,6 +7,7 @@ import { Department } from '../../entities/department.entity';
 import { Calendar } from '../../entities/calendar.entity';
 import { TodoReminder } from '../../entities/todo-reminder.entity';
 import { AuditLog } from '../../entities/audit-log.entity';
+import { EmployeeSchedule } from '../../entities/employee-schedule.entity';
 import { ReportController, TodoReminderController, AuditLogController } from './report.controller';
 import { ReportService } from './report.service';
 
@@ -20,6 +21,7 @@ import { ReportService } from './report.service';
       Calendar,
       TodoReminder,
       AuditLog,
+      EmployeeSchedule,
     ]),
   ],
   controllers: [ReportController, TodoReminderController, AuditLogController],

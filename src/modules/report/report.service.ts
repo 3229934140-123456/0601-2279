@@ -9,11 +9,13 @@ import { LeaveType, LeaveBalance } from '../../entities/leave-balance.entity';
 import { Employee } from '../../entities/employee.entity';
 import { Department } from '../../entities/department.entity';
 import { Calendar } from '../../entities/calendar.entity';
+import { CalendarType } from '../../entities/calendar.entity';
 import {
   TodoReminder,
   TodoStatus,
 } from '../../entities/todo-reminder.entity';
 import { AuditLog } from '../../entities/audit-log.entity';
+import { EmployeeSchedule } from '../../entities/employee-schedule.entity';
 import {
   QueryLeaveDetailDto,
   MonthlyAbsenceSummaryDto,
@@ -42,6 +44,8 @@ export class ReportService {
     private readonly todoReminderRepository: Repository<TodoReminder>,
     @InjectRepository(AuditLog)
     private readonly auditLogRepository: Repository<AuditLog>,
+    @InjectRepository(EmployeeSchedule)
+    private readonly scheduleRepository: Repository<EmployeeSchedule>,
   ) {}
 
   async getPersonalLeaveDetail(
@@ -247,15 +251,48 @@ export class ReportService {
     const { year, month, departmentId } = query;
     const monthStart = new Date(year, month - 1, 1);
     const monthEnd = new Date(year, month, 0);
+    monthStart.setHours(0, 0, 0, 0);
+    monthEnd.setHours(23, 59, 59, 999);
 
+    // 获取当月所有日期
+    const monthDates: Date[] = [];
+    for (let d = new Date(monthStart); d <= monthEnd; d.setDate(d.getDate() + 1)) {
+      monthDates.push(new Date(d));
+    }
+
+    // 获取当月日历信息（工作日/节假日/周末）
     const calendars = await this.calendarRepository.find({
       where: {
         date: Between(monthStart, monthEnd),
-        isWorkday: true,
       },
     });
-    const totalWorkdays = calendars.length;
+    const calendarMap = new Map<string, Calendar>();
+    for (const cal of calendars) {
+      const dateStr = cal.date.toISOString().split('T')[0];
+      calendarMap.set(dateStr, cal);
+    }
 
+    // 计算当月真正的工作日数（排除节假日、周末，包含调休上班）
+    let totalWorkdays = 0;
+    const workdaySet = new Set<string>();
+    for (const date of monthDates) {
+      const dateStr = date.toISOString().split('T')[0];
+      const cal = calendarMap.get(dateStr);
+      let isWorkday = true;
+      if (cal) {
+        if (cal.isHoliday) isWorkday = false;
+        else if (cal.isWeekend && cal.type !== CalendarType.ADJUSTED_WORKDAY) isWorkday = false;
+      } else {
+        const weekday = date.getDay();
+        if (weekday === 0 || weekday === 6) isWorkday = false;
+      }
+      if (isWorkday) {
+        totalWorkdays++;
+        workdaySet.add(dateStr);
+      }
+    }
+
+    // 获取员工列表
     const employeeQueryBuilder = this.employeeRepository.createQueryBuilder('e');
     employeeQueryBuilder.leftJoinAndSelect('e.department', 'department');
     if (departmentId) {
@@ -263,6 +300,7 @@ export class ReportService {
     }
     const employees = await employeeQueryBuilder.getMany();
 
+    // 获取所有当月有交叉的已通过请假申请
     const leaveQueryBuilder = this.leaveRequestRepository.createQueryBuilder('lr');
     leaveQueryBuilder.leftJoinAndSelect('lr.employee', 'employee');
     leaveQueryBuilder.leftJoinAndSelect('employee.department', 'department');
@@ -277,6 +315,29 @@ export class ReportService {
 
     const leaveRequests = await leaveQueryBuilder.getMany();
 
+    // 预获取所有相关员工在该月的排班休息日
+    const employeeIds = employees.map(e => e.id);
+    let allSchedules: EmployeeSchedule[] = [];
+    if (employeeIds.length > 0) {
+      allSchedules = await this.scheduleRepository
+        .createQueryBuilder('es')
+        .where('es.employeeId IN (:...employeeIds)', { employeeIds })
+        .andWhere('es.date BETWEEN :monthStart AND :monthEnd', { monthStart, monthEnd })
+        .andWhere('es.isWorkingDay = :isWorkingDay', { isWorkingDay: false })
+        .getMany();
+    }
+
+    // 构建排班休息日Map: employeeId -> Set<dateStr>
+    const scheduleOffMap = new Map<string, Set<string>>();
+    for (const sched of allSchedules) {
+      const dateStr = sched.date.toISOString().split('T')[0];
+      if (!scheduleOffMap.has(sched.employeeId)) {
+        scheduleOffMap.set(sched.employeeId, new Set());
+      }
+      scheduleOffMap.get(sched.employeeId)!.add(dateStr);
+    }
+
+    // 初始化员工统计
     const employeeMap = new Map<string, any>();
     for (const emp of employees) {
       employeeMap.set(emp.id, {
@@ -295,27 +356,39 @@ export class ReportService {
       });
     }
 
+    // 处理每个请假申请，计算真实缺勤天数
     for (const req of leaveRequests) {
-      const overlapDays = this.calculateOverlapDays(req.startDate, req.endDate, monthStart, monthEnd);
       const empStat = employeeMap.get(req.employeeId);
       if (!empStat) continue;
 
-      empStat.totalAbsenceDays += overlapDays;
+      // 计算该申请在当月的真实缺勤天数
+      const actualDays = this.calculateActualAbsenceDaysInMonth(
+        req,
+        year,
+        month,
+        workdaySet,
+        scheduleOffMap.get(req.employeeId),
+      );
+
+      if (actualDays <= 0) continue;
+
+      // 按假类型累加
+      empStat.totalAbsenceDays = Number((empStat.totalAbsenceDays + actualDays).toFixed(1));
       switch (req.leaveType) {
         case LeaveType.SICK:
-          empStat.sickDays += overlapDays;
+          empStat.sickDays = Number((empStat.sickDays + actualDays).toFixed(1));
           break;
         case LeaveType.PERSONAL:
-          empStat.personalDays += overlapDays;
+          empStat.personalDays = Number((empStat.personalDays + actualDays).toFixed(1));
           break;
         case LeaveType.ANNUAL:
-          empStat.annualDays += overlapDays;
+          empStat.annualDays = Number((empStat.annualDays + actualDays).toFixed(1));
           break;
         case LeaveType.COMPENSATORY:
-          empStat.compensatoryDays += overlapDays;
+          empStat.compensatoryDays = Number((empStat.compensatoryDays + actualDays).toFixed(1));
           break;
         default:
-          empStat.otherDays += overlapDays;
+          empStat.otherDays = Number((empStat.otherDays + actualDays).toFixed(1));
       }
 
       empStat.absenceRequests.push({
@@ -323,17 +396,20 @@ export class ReportService {
         requestNo: req.requestNo,
         leaveType: req.leaveType,
         leaveTypeName: this.getLeaveTypeLabel(req.leaveType),
+        durationType: req.durationType,
         startDate: req.startDate,
         endDate: req.endDate,
         totalDays: req.totalDays,
-        overlapDays,
+        actualDaysInMonth: actualDays,
       });
     }
 
+    // 排序：按缺勤天数降序
     const employeeSummaries = Array.from(employeeMap.values()).sort(
       (a, b) => b.totalAbsenceDays - a.totalAbsenceDays,
     );
 
+    // 部门汇总
     let departmentSummary: any;
     if (departmentId) {
       const dept = await this.departmentRepository.findOne({ where: { id: departmentId } });
@@ -377,6 +453,64 @@ export class ReportService {
       departmentSummary,
       employeeSummaries,
     };
+  }
+
+  /**
+   * 计算某个请假申请在指定月份的真实缺勤天数
+   * 规则：
+   * 1. 只计算落在当月的日期
+   * 2. 只计算是工作日（非节假日、非周末）的日期
+   * 3. 排除员工的排班休息日
+   * 4. 半天假算0.5天
+   */
+  private calculateActualAbsenceDaysInMonth(
+    request: LeaveRequest,
+    year: number,
+    month: number,
+    workdaySet: Set<string>,
+    scheduleOffSet?: Set<string>,
+  ): number {
+    const reqStart = new Date(request.startDate);
+    const reqEnd = new Date(request.endDate);
+    reqStart.setHours(0, 0, 0, 0);
+    reqEnd.setHours(23, 59, 59, 999);
+
+    const monthStart = new Date(year, month - 1, 1);
+    const monthEnd = new Date(year, month, 0);
+    monthStart.setHours(0, 0, 0, 0);
+    monthEnd.setHours(23, 59, 59, 999);
+
+    // 计算实际重叠的日期范围
+    const overlapStart = reqStart > monthStart ? reqStart : monthStart;
+    const overlapEnd = reqEnd < monthEnd ? reqEnd : monthEnd;
+
+    if (overlapStart > overlapEnd) return 0;
+
+    const isHalfDay = request.durationType && request.durationType !== 'full_day';
+    let totalDays = 0;
+
+    // 遍历重叠范围内的每一天
+    for (let d = new Date(overlapStart); d <= overlapEnd; d.setDate(d.getDate() + 1)) {
+      const dateStr = d.toISOString().split('T')[0];
+
+      // 必须是工作日（已排除节假日、周末）
+      if (!workdaySet.has(dateStr)) continue;
+
+      // 排除排班休息日
+      if (scheduleOffSet && scheduleOffSet.has(dateStr)) continue;
+
+      // 如果是半天假，只算0.5天（且必须是请假的开始或结束日）
+      if (isHalfDay) {
+        const reqDateStr = reqStart.toISOString().split('T')[0];
+        if (dateStr === reqDateStr) {
+          totalDays += 0.5;
+        }
+      } else {
+        totalDays += 1;
+      }
+    }
+
+    return Number(totalDays.toFixed(1));
   }
 
   async getTodoReminders(
@@ -504,23 +638,6 @@ export class ReportService {
 
     const [list, total] = await queryBuilder.getManyAndCount();
     return createPaginatedResponse(list, total, page, pageSize);
-  }
-
-  private calculateOverlapDays(
-    start1: Date,
-    end1: Date,
-    start2: Date,
-    end2: Date,
-  ): number {
-    const overlapStart = start1 > start2 ? start1 : start2;
-    const overlapEnd = end1 < end2 ? end1 : end2;
-
-    if (overlapStart > overlapEnd) return 0;
-
-    const msPerDay = 1000 * 60 * 60 * 24;
-    const days = Math.ceil((overlapEnd.getTime() - overlapStart.getTime() + msPerDay) / msPerDay);
-
-    return Number(days.toFixed(1));
   }
 
   private getLeaveTypeLabel(type: LeaveType): string {
